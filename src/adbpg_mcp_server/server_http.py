@@ -42,7 +42,7 @@ graphrag_is_available = False
 llm_memory_is_available = False
 
 logging.basicConfig(
-        level=logging.DEBUG,
+        level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
 logger = logging.getLogger("ADBPG MCP Server")

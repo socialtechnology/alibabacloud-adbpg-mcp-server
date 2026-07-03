@@ -75,6 +75,10 @@ ADBPG_DATABASE=your-db-name
 # Internal token used only between the OAuth proxy and MCP backend.
 MCP_AUTH_TOKEN=replace-with-long-random-internal-token
 
+# Optional logging verbosity (DEBUG, INFO, WARNING, ERROR). Defaults to INFO.
+# Avoid DEBUG in production; it is very verbose and may log request details.
+# LOG_LEVEL=INFO
+
 # Optional GraphRAG
 # GRAPHRAG_API_KEY=
 # GRAPHRAG_BASE_URL=
@@ -113,12 +117,21 @@ OAUTH_INTROSPECTION_URL=https://issuer.example.com/oauth2/introspect
 OAUTH_INTROSPECTION_CLIENT_ID=proxy-introspection-client-id
 OAUTH_INTROSPECTION_CLIENT_SECRET=proxy-introspection-client-secret
 
-# Optional but recommended.
-OAUTH_REQUIRED_SCOPES=adbpg:mcp
-OAUTH_EXPECTED_AUDIENCE=https://mcp.example.com/mcp
 OAUTH_TOKEN_CACHE_SECONDS=30
 MCP_RESOURCE_NAME="AnalyticDB PostgreSQL MCP Server"
+
+# Optional hardening. Leave these commented out until the connection works.
+# Only enable them after confirming your OAuth provider returns matching
+# "scope" and "aud" claims in the introspection response; otherwise every
+# valid request is rejected with 401/403.
+# OAUTH_REQUIRED_SCOPES=adbpg:mcp
+# OAUTH_EXPECTED_AUDIENCE=https://mcp.example.com/mcp
+
+# Optional logging verbosity (DEBUG, INFO, WARNING, ERROR). Defaults to INFO.
+# LOG_LEVEL=INFO
 ```
+
+> **Note:** With `OAUTH_REQUIRED_SCOPES` and `OAUTH_EXPECTED_AUDIENCE` left commented out, the proxy accepts any active token from your provider. Get the connection working this way first, then enable them for tighter access control once you have confirmed your provider returns matching `scope`/`aud` claims.
 
 Lock down the environment files:
 
@@ -203,33 +216,14 @@ sudo journalctl -u adbpg-mcp-oauth-proxy.service -f
 
 Claude.ai must reach the MCP server through a public HTTPS URL. The example below uses Nginx for `mcp.example.com`.
 
-Install Certbot and create a TLS certificate:
+Make sure your domain's DNS `A`/`AAAA` record already points to this server, and that ports 80 and 443 are open, before requesting a certificate.
 
-```bash
-sudo apt install -y certbot python3-certbot-nginx
-sudo systemctl stop nginx
-sudo certbot certonly --standalone -d mcp.example.com
-sudo systemctl start nginx
-```
-
-Create `/etc/nginx/sites-available/adbpg-mcp.conf`:
+First create the site as an **HTTP-only** reverse proxy. Certbot will add the TLS configuration in the next step. Create `/etc/nginx/sites-available/adbpg-mcp.conf`:
 
 ```nginx
 server {
     listen 80;
     server_name mcp.example.com;
-
-    location / {
-        return 301 https://$host$request_uri;
-    }
-}
-
-server {
-    listen 443 ssl http2;
-    server_name mcp.example.com;
-
-    ssl_certificate /etc/letsencrypt/live/mcp.example.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/mcp.example.com/privkey.pem;
 
     location / {
         proxy_pass http://127.0.0.1:3001;
@@ -255,6 +249,22 @@ sudo nginx -t
 sudo systemctl reload nginx
 ```
 
+Now obtain the certificate with the Nginx plugin. This edits the site to add the `443 ssl` server block, sets up the HTTP→HTTPS redirect, and installs an automatic renewal timer that reloads Nginx (unlike `--standalone`, it does not need port 80 to be free, so unattended renewals keep working):
+
+```bash
+sudo apt install -y certbot python3-certbot-nginx
+sudo certbot --nginx -d mcp.example.com --redirect
+```
+
+Verify that automatic renewal works:
+
+```bash
+sudo systemctl list-timers | grep certbot
+sudo certbot renew --dry-run
+```
+
+After Certbot finishes, the `location /` block above lives inside the new `443 ssl` server block. If you edit it later, keep the `proxy_*` headers intact and re-run `sudo nginx -t && sudo systemctl reload nginx`.
+
 ## 7. Configure the OAuth Provider for Claude.ai
 
 In your OAuth provider, create a client for Claude.ai:
@@ -271,7 +281,7 @@ Enter these values in Claude.ai:
 - MCP server URL: `https://mcp.example.com/mcp`
 - OAuth Client ID: the client ID created for Claude.ai
 - OAuth Client Secret: the client secret created for Claude.ai
-- Scopes: `adbpg:mcp`
+- Scopes: leave empty for the first connection; set `adbpg:mcp` only after you enable `OAUTH_REQUIRED_SCOPES`
 
 The proxy also needs credentials for token introspection. Some providers allow you to reuse the same client configured in Claude.ai, but production deployments should use a separate introspection or resource-server client when the provider supports it.
 
@@ -290,9 +300,11 @@ Expected response body:
   "resource": "https://mcp.example.com/mcp",
   "authorization_servers": ["https://issuer.example.com"],
   "bearer_methods_supported": ["header"],
-  "scopes_supported": ["adbpg:mcp"]
+  "resource_name": "AnalyticDB PostgreSQL MCP Server"
 }
 ```
+
+The `scopes_supported` field only appears once you set `OAUTH_REQUIRED_SCOPES`.
 
 Check the unauthenticated challenge:
 
@@ -318,14 +330,7 @@ If the token is valid, the proxy forwards the request to the MCP backend.
 
 ## 9. Operations
 
-Restart services:
-
-```bash
-sudo systemctl restart adbpg-mcp-backend.service
-sudo systemctl restart adbpg-mcp-oauth-proxy.service
-```
-
-Reload after changing environment files:
+Restart services (also required after editing the `.env` files, since `systemd` only reads them at start):
 
 ```bash
 sudo systemctl restart adbpg-mcp-backend.service adbpg-mcp-oauth-proxy.service

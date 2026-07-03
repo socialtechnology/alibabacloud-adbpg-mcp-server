@@ -126,6 +126,8 @@ curl http://localhost:3001/mcp \
 
 The proxy validates the incoming OAuth bearer token through `OAUTH_INTROSPECTION_URL`. If the token is active and matches the optional scope/audience checks, the proxy forwards the request to the MCP backend with `Authorization: Bearer <MCP_AUTH_TOKEN>`.
 
+> **Enable scope/audience checks last.** `OAUTH_REQUIRED_SCOPES` and `OAUTH_EXPECTED_AUDIENCE` are only enforced when set, and they are checked against the `scope` and `aud` fields returned by your provider's introspection endpoint. Many providers do not emit these fields by default, which would cause every otherwise-valid request to be rejected (`403`/`401`). Get the connection working **without** these variables first, then enable them once you have confirmed via `OAUTH_INTROSPECTION_URL` that your provider actually returns matching `scope`/`aud` claims.
+
 ## MCP Integration
 
 To integrate this server with a parent MCP client, add the following configuration to the client's configuration file. The arguments in the `args` array will depend on the transport protocol you choose.
@@ -324,12 +326,28 @@ For the optional OAuth reverse proxy:
 - `OAUTH_TOKEN_CACHE_SECONDS`: Optional introspection cache TTL. Defaults to `30`.
 - `MCP_RESOURCE_NAME`: Optional display name in the OAuth protected resource metadata.
 
-MCP Server requires the following environment variables to initialize graphRAG and llm memory server:
+The following environment variables are optional. GraphRAG tools are enabled only when all `GRAPHRAG_*` variables are set, and LLM Memory tools only when the required `LLMEMORY_*` variables are set; otherwise those tools are disabled automatically.
 
-- `API_KEY`: API key for LLM provider or embedding API
-- `BASE_URL`: Base URL for LLM or embedding service endpoint
-- `LLM_MODEL`: LLM model name or identifier
-- `EMBEDDING_MODEL`: Embedding model name or identifier
+GraphRAG:
+
+- `GRAPHRAG_API_KEY`: API key for the GraphRAG LLM provider
+- `GRAPHRAG_BASE_URL`: Base URL for the GraphRAG LLM endpoint
+- `GRAPHRAG_LLM_MODEL`: GraphRAG LLM model name
+- `GRAPHRAG_EMBEDDING_API_KEY`: API key for the GraphRAG embedding provider
+- `GRAPHRAG_EMBEDDING_BASE_URL`: Base URL for the GraphRAG embedding endpoint
+- `GRAPHRAG_EMBEDDING_MODEL`: GraphRAG embedding model name
+
+LLM Memory:
+
+- `LLMEMORY_API_KEY`: API key for the LLM Memory provider
+- `LLMEMORY_BASE_URL`: Base URL for the LLM Memory endpoint
+- `LLMEMORY_LLM_MODEL`: LLM Memory model name
+- `LLMEMORY_EMBEDDING_MODEL`: LLM Memory embedding model name
+- `LLMEMORY_ENABLE_GRAPH`: Enable the graph engine for LLM Memory (default: `false`)
+
+Logging:
+
+- `LOG_LEVEL`: Logging verbosity for the server and OAuth proxy (`DEBUG`, `INFO`, `WARNING`, `ERROR`). Defaults to `INFO`.
 
 
 ## Dependencies

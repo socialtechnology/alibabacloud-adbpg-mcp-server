@@ -71,10 +71,15 @@ class OAuthIntrospectionProxy:
         await self._client.aclose()
 
     async def validate_token(self, token: str) -> dict[str, Any]:
-        cached = self._token_cache.get(token)
         now = time.monotonic()
+        cached = self._token_cache.get(token)
         if cached and cached[0] > now:
             return cached[1]
+
+        # Drop expired entries so the cache does not grow unbounded over time.
+        expired = [key for key, (expiry, _) in self._token_cache.items() if expiry <= now]
+        for key in expired:
+            del self._token_cache[key]
 
         auth_value = base64.b64encode(
             f"{self.oauth_client_id}:{self.oauth_client_secret}".encode("utf-8")
@@ -271,7 +276,7 @@ def main() -> None:
     args = parser.parse_args()
 
     logging.basicConfig(
-        level=logging.INFO,
+        level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
     uvicorn.run(create_app(), host=args.host, port=args.port)
