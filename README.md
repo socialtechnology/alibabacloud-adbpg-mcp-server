@@ -64,6 +64,68 @@ uv run adbpg-mcp-server --transport http --host 0.0.0.0 --port 3000 --auth-token
 
 > **Security:** When binding to `0.0.0.0` or any network-accessible address, always set an authentication token via `--auth-token` or the `MCP_AUTH_TOKEN` environment variable. Without a token, the `/mcp` endpoint is open to unauthenticated access. Clients must include the `Authorization: Bearer <token>` header in all requests.
 
+### OAuth Reverse Proxy for Claude.ai and HTTP Mode
+
+This repository also includes an optional OAuth introspection reverse proxy. Use it when a remote MCP client, such as Claude.ai, authenticates with OAuth while the MCP backend remains protected by a private static `MCP_AUTH_TOKEN`.
+
+The proxy implements the MCP OAuth resource-server pieces needed by remote HTTP clients:
+
+- `/.well-known/oauth-protected-resource/mcp`
+- `WWW-Authenticate: Bearer resource_metadata="..."`
+- OAuth bearer token validation through an introspection endpoint
+- Forwarding valid requests to the internal MCP backend with `MCP_AUTH_TOKEN`
+
+Run the MCP backend on loopback only:
+
+```bash
+export MCP_AUTH_TOKEN="internal-mcp-token"
+uv run adbpg-mcp-server --transport http --host 127.0.0.1 --port 3000
+```
+
+Run the OAuth proxy in front of it:
+
+```bash
+export MCP_PUBLIC_URL="https://mcp.example.com/mcp"
+export MCP_BACKEND_URL="http://127.0.0.1:3000/mcp"
+export MCP_AUTH_TOKEN="internal-mcp-token"
+export OAUTH_AUTHORIZATION_SERVER_ISSUER="https://issuer.example.com"
+export OAUTH_INTROSPECTION_URL="https://issuer.example.com/oauth2/introspect"
+export OAUTH_INTROSPECTION_CLIENT_ID="proxy-introspection-client-id"
+export OAUTH_INTROSPECTION_CLIENT_SECRET="proxy-introspection-client-secret"
+
+# Optional hardening
+export OAUTH_REQUIRED_SCOPES="adbpg:mcp"
+export OAUTH_EXPECTED_AUDIENCE="https://mcp.example.com/mcp"
+
+uv run adbpg-oauth-proxy --host 0.0.0.0 --port 3001
+```
+
+For Claude.ai, create/register an OAuth client in your OAuth provider and use the redirect URI shown by Claude.ai during connector setup. Enable Authorization Code with PKCE if your provider has that option. Then enter these values in Claude.ai:
+
+- MCP server URL: `https://mcp.example.com/mcp`
+- OAuth Client ID: the Claude.ai OAuth client ID from your provider
+- OAuth Client Secret: the Claude.ai OAuth client secret from your provider
+- Scopes: `adbpg:mcp`, if you configured `OAUTH_REQUIRED_SCOPES`
+
+The proxy's `OAUTH_INTROSPECTION_CLIENT_ID` and `OAUTH_INTROSPECTION_CLIENT_SECRET` are used to call the introspection endpoint. Some providers allow this to be the same OAuth client that Claude.ai uses, but a separate introspection/resource-server client is cleaner for production.
+
+For manual testing, clients can first request an access token from the OAuth provider, then call the proxy:
+
+```bash
+ACCESS_TOKEN="$(
+  curl -s -u "claude-oauth-client-id:claude-oauth-client-secret" \
+    -d grant_type=client_credentials \
+    -d scope=adbpg:mcp \
+    https://issuer.example.com/oauth2/token |
+  jq -r .access_token
+)"
+
+curl http://localhost:3001/mcp \
+  -H "Authorization: Bearer ${ACCESS_TOKEN}"
+```
+
+The proxy validates the incoming OAuth bearer token through `OAUTH_INTROSPECTION_URL`. If the token is active and matches the optional scope/audience checks, the proxy forwards the request to the MCP backend with `Authorization: Bearer <MCP_AUTH_TOKEN>`.
+
 ## MCP Integration
 
 To integrate this server with a parent MCP client, add the following configuration to the client's configuration file. The arguments in the `args` array will depend on the transport protocol you choose.
@@ -156,7 +218,7 @@ To integrate this server with a parent MCP client, add the following configurati
         - `context` (`text`): The textual content of the file.
 
 * `adbpg_graphrag_query`
-    - **Description:** Query the graphrag using the specified query string and mode。
+    - **Description:** Query the graphrag using the specified query string and mode.
     - **Parameters:**
         - `query_str` (`text`): the query content.
         - `query_mode` (`text`): The query mode, choose from `[bypass, naive, local, global, hybrid, mix]`. If null, defaults to `mix`.
@@ -249,7 +311,20 @@ For HTTP transport mode, the following optional variable enables endpoint authen
 
 - `MCP_AUTH_TOKEN`: Bearer token for HTTP endpoint authentication (can also be set via `--auth-token` CLI argument). **Strongly recommended** when binding to non-loopback addresses.
 
-MCP Server requires the following environment variables to initialize graphRAG and llm memory server：
+For the optional OAuth reverse proxy:
+
+- `MCP_PUBLIC_URL`: Public MCP URL entered in Claude.ai, for example `https://mcp.example.com/mcp`.
+- `OAUTH_AUTHORIZATION_SERVER_ISSUER`: OAuth authorization server issuer URL advertised to MCP clients.
+- `OAUTH_INTROSPECTION_URL`: OAuth token introspection endpoint.
+- `OAUTH_INTROSPECTION_CLIENT_ID`: OAuth client ID used by the proxy to call the introspection endpoint. `OAUTH_CLIENT_ID` is also accepted for backward compatibility.
+- `OAUTH_INTROSPECTION_CLIENT_SECRET`: OAuth client secret used by the proxy to call the introspection endpoint. `OAUTH_CLIENT_SECRET` is also accepted for backward compatibility.
+- `MCP_BACKEND_URL`: Internal MCP backend URL. Defaults to `http://127.0.0.1:3000/mcp`.
+- `OAUTH_REQUIRED_SCOPES`: Optional space-separated or comma-separated scopes required on the access token.
+- `OAUTH_EXPECTED_AUDIENCE`: Optional audience value required on the access token.
+- `OAUTH_TOKEN_CACHE_SECONDS`: Optional introspection cache TTL. Defaults to `30`.
+- `MCP_RESOURCE_NAME`: Optional display name in the OAuth protected resource metadata.
+
+MCP Server requires the following environment variables to initialize graphRAG and llm memory server:
 
 - `API_KEY`: API key for LLM provider or embedding API
 - `BASE_URL`: Base URL for LLM or embedding service endpoint
