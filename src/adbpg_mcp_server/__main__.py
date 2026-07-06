@@ -26,8 +26,8 @@ def main():
     http_group.add_argument(
         "--port",
         type = int,
-        default = 3000,
-        help = "Port to bind the HTTP server to (default: 3000)."
+        default = 3001,
+        help = "Port to bind the HTTP server to (default: 3001)."
     )
     http_group.add_argument(
         "--auth-token",

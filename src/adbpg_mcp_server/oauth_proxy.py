@@ -318,7 +318,7 @@ def create_app() -> Starlette:
     }
     common = dict(
         authorization_server_issuer=_required_env("OAUTH_AUTHORIZATION_SERVER_ISSUER"),
-        backend_url=os.getenv("MCP_BACKEND_URL", "http://127.0.0.1:3000/mcp"),
+        backend_url=os.getenv("MCP_BACKEND_URL", "http://127.0.0.1:3001/mcp"),
         backend_auth_token=os.getenv("MCP_AUTH_TOKEN"),
         public_resource_url=os.getenv("MCP_PUBLIC_URL"),
         required_scopes=required_scopes,
@@ -369,7 +369,7 @@ def create_app() -> Starlette:
 def main() -> None:
     parser = argparse.ArgumentParser(description="OAuth reverse proxy for adbpg-mcp-server")
     parser.add_argument("--host", default=os.getenv("OAUTH_PROXY_HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int, default=int(os.getenv("OAUTH_PROXY_PORT", "3001")))
+    parser.add_argument("--port", type=int, default=int(os.getenv("OAUTH_PROXY_PORT", "3000")))
     args = parser.parse_args()
 
     logging.basicConfig(

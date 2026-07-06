@@ -4,9 +4,9 @@ This guide runs the AnalyticDB PostgreSQL MCP Server in the background with `sys
 
 Deployment architecture:
 
-- `adbpg-mcp-server`: internal MCP backend, listening on `127.0.0.1:3000`.
-- `adbpg-oauth-proxy`: OAuth proxy for Claude.ai, listening on `127.0.0.1:3001`.
-- HTTPS reverse proxy, such as Nginx or Caddy, exposing `https://mcp.example.com/mcp` to `127.0.0.1:3001`.
+- `adbpg-mcp-server`: internal MCP backend, listening on `127.0.0.1:3001`.
+- `adbpg-oauth-proxy`: OAuth proxy for Claude.ai, listening on `127.0.0.1:3000`.
+- HTTPS reverse proxy, such as Nginx or Caddy, exposing `https://mcp.example.com/mcp` to `127.0.0.1:3000`.
 
 Claude.ai requires a public HTTPS URL. Do not expose the MCP backend directly to the internet.
 
@@ -26,30 +26,29 @@ uv --version
 sudo install -m 755 "$HOME/.local/bin/uv" /usr/local/bin/uv
 ```
 
-## 2. Create a Linux User
+## 2. Install the Python Runtime
+
+This guide runs the services as the `root` user, so no dedicated service account is created. Install the Python 3.11 runtime with `uv` as root:
 
 ```bash
-sudo useradd --system --create-home --shell /usr/sbin/nologin adbpgmcp
-sudo -H -u adbpgmcp /usr/local/bin/uv python install 3.11
+/usr/local/bin/uv python install 3.11
 ```
+
+> **Security note:** Running as `root` is the simplest setup but gives the MCP process full system privileges. For a hardened deployment, create an unprivileged service account instead and set `User=`/`Group=` in the systemd units accordingly.
 
 ## 3. Deploy the Source Code
 
-Example application path:
+The application root is `/opt/alibabacloud-adbpg-mcp-server` (the repository clone). The Python package lives under `src/adbpg_mcp_server`, and `uv` creates the virtualenv at `/opt/alibabacloud-adbpg-mcp-server/.venv`.
 
 ```bash
-sudo mkdir -p /opt/adbpg-mcp-server
-sudo chown -R "$USER":"$USER" /opt/adbpg-mcp-server
-git clone https://github.com/aliyun/alibabacloud-adbpg-mcp-server.git /opt/adbpg-mcp-server
-sudo chown -R adbpgmcp:adbpgmcp /opt/adbpg-mcp-server
-sudo -H -u adbpgmcp sh -c 'cd /opt/adbpg-mcp-server && /usr/local/bin/uv sync --python 3.11'
+git clone https://github.com/aliyun/alibabacloud-adbpg-mcp-server.git /opt/alibabacloud-adbpg-mcp-server
+cd /opt/alibabacloud-adbpg-mcp-server && /usr/local/bin/uv sync --python 3.11
 ```
 
-If you are deploying from a local source tree, copy this repository to `/opt/adbpg-mcp-server`, then run:
+If you are deploying from a local source tree, copy this repository to `/opt/alibabacloud-adbpg-mcp-server`, then run:
 
 ```bash
-sudo chown -R adbpgmcp:adbpgmcp /opt/adbpg-mcp-server
-sudo -H -u adbpgmcp sh -c 'cd /opt/adbpg-mcp-server && /usr/local/bin/uv sync --python 3.11'
+cd /opt/alibabacloud-adbpg-mcp-server && /usr/local/bin/uv sync --python 3.11
 ```
 
 ## 4. Create Environment Files
@@ -120,7 +119,7 @@ Create `/etc/adbpg-mcp/oauth-proxy.env`.
 MCP_PUBLIC_URL=https://mcp.example.com/mcp
 
 # Internal backend URL.
-MCP_BACKEND_URL=http://127.0.0.1:3000/mcp
+MCP_BACKEND_URL=http://127.0.0.1:3001/mcp
 
 # Must match backend.env.
 MCP_AUTH_TOKEN=replace-with-long-random-internal-token
@@ -166,7 +165,7 @@ MCP_RESOURCE_NAME="AnalyticDB PostgreSQL MCP Server"
 MCP_PUBLIC_URL=https://mcp.example.com/mcp
 
 # Internal backend URL.
-MCP_BACKEND_URL=http://127.0.0.1:3000/mcp
+MCP_BACKEND_URL=http://127.0.0.1:3001/mcp
 
 # Must match backend.env.
 MCP_AUTH_TOKEN=replace-with-long-random-internal-token
@@ -202,8 +201,8 @@ MCP_RESOURCE_NAME="AnalyticDB PostgreSQL MCP Server"
 Lock down the environment files:
 
 ```bash
-sudo chown -R root:adbpgmcp /etc/adbpg-mcp
-sudo chmod 640 /etc/adbpg-mcp/*.env
+sudo chown -R root:root /etc/adbpg-mcp
+sudo chmod 600 /etc/adbpg-mcp/*.env
 ```
 
 ## 5. Create systemd Services
@@ -220,11 +219,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=adbpgmcp
-Group=adbpgmcp
-WorkingDirectory=/opt/adbpg-mcp-server
+User=root
+Group=root
+WorkingDirectory=/opt/alibabacloud-adbpg-mcp-server
 EnvironmentFile=/etc/adbpg-mcp/backend.env
-ExecStart=/opt/adbpg-mcp-server/.venv/bin/adbpg-mcp-server --transport http --host 127.0.0.1 --port 3000
+ExecStart=/opt/alibabacloud-adbpg-mcp-server/.venv/bin/adbpg-mcp-server --transport http --host 127.0.0.1 --port 3001
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
@@ -247,11 +246,11 @@ Requires=adbpg-mcp-backend.service
 
 [Service]
 Type=simple
-User=adbpgmcp
-Group=adbpgmcp
-WorkingDirectory=/opt/adbpg-mcp-server
+User=root
+Group=root
+WorkingDirectory=/opt/alibabacloud-adbpg-mcp-server
 EnvironmentFile=/etc/adbpg-mcp/oauth-proxy.env
-ExecStart=/opt/adbpg-mcp-server/.venv/bin/adbpg-oauth-proxy --host 127.0.0.1 --port 3001
+ExecStart=/opt/alibabacloud-adbpg-mcp-server/.venv/bin/adbpg-oauth-proxy --host 127.0.0.1 --port 3000
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
@@ -292,7 +291,7 @@ server {
     server_name mcp.example.com;
 
     location / {
-        proxy_pass http://127.0.0.1:3001;
+        proxy_pass http://127.0.0.1:3000;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -423,6 +422,6 @@ sudo journalctl -u adbpg-mcp-oauth-proxy.service --since "1 hour ago"
 Update the application:
 
 ```bash
-sudo -H -u adbpgmcp sh -c 'cd /opt/adbpg-mcp-server && git pull && /usr/local/bin/uv sync --python 3.11'
+cd /opt/alibabacloud-adbpg-mcp-server && git pull && /usr/local/bin/uv sync --python 3.11
 sudo systemctl restart adbpg-mcp-backend.service adbpg-mcp-oauth-proxy.service
 ```

@@ -55,38 +55,43 @@ uv run adbpg-mcp-server --transport stdio
 This mode exposes an HTTP server, which is useful for testing, debugging, or direct integration via REST APIs.
 
 ```bash
-# Run the server in HTTP mode on the default host and port (127.0.0.1:3000)
+# Run the server in HTTP mode on the default host and port (127.0.0.1:3001)
 uv run adbpg-mcp-server --transport http
 
 # Specify a custom host and port with authentication
-uv run adbpg-mcp-server --transport http --host 0.0.0.0 --port 3000 --auth-token your-secret-token
+uv run adbpg-mcp-server --transport http --host 0.0.0.0 --port 3001 --auth-token your-secret-token
 ```
 
 > **Security:** When binding to `0.0.0.0` or any network-accessible address, always set an authentication token via `--auth-token` or the `MCP_AUTH_TOKEN` environment variable. Without a token, the `/mcp` endpoint is open to unauthenticated access. Clients must include the `Authorization: Bearer <token>` header in all requests.
 
 ### OAuth Reverse Proxy for Claude.ai and HTTP Mode
 
-This repository also includes an optional OAuth introspection reverse proxy. Use it when a remote MCP client, such as Claude.ai, authenticates with OAuth while the MCP backend remains protected by a private static `MCP_AUTH_TOKEN`.
+This repository also includes an optional OAuth reverse proxy. Use it when a remote MCP client, such as Claude.ai, authenticates with OAuth while the MCP backend remains protected by a private static `MCP_AUTH_TOKEN`.
+
+The proxy validates access tokens in one of two modes:
+
+- **JWT / JWKS (recommended, and required for Auth0):** set `OAUTH_JWKS_URL`. Tokens are verified locally against the provider's public keys, with no per-request call to the provider. See the Auth0 example below.
+- **RFC 7662 introspection:** leave `OAUTH_JWKS_URL` unset and configure `OAUTH_INTROSPECTION_URL` with introspection client credentials. Use only for opaque tokens; Auth0 does not support this for access tokens.
 
 The proxy implements the MCP OAuth resource-server pieces needed by remote HTTP clients:
 
 - `/.well-known/oauth-protected-resource/mcp`
 - `WWW-Authenticate: Bearer resource_metadata="..."`
-- OAuth bearer token validation through an introspection endpoint
+- OAuth bearer token validation through JWT/JWKS verification or an introspection endpoint
 - Forwarding valid requests to the internal MCP backend with `MCP_AUTH_TOKEN`
 
 Run the MCP backend on loopback only:
 
 ```bash
 export MCP_AUTH_TOKEN="internal-mcp-token"
-uv run adbpg-mcp-server --transport http --host 127.0.0.1 --port 3000
+uv run adbpg-mcp-server --transport http --host 127.0.0.1 --port 3001
 ```
 
 Run the OAuth proxy in front of it:
 
 ```bash
 export MCP_PUBLIC_URL="https://mcp.example.com/mcp"
-export MCP_BACKEND_URL="http://127.0.0.1:3000/mcp"
+export MCP_BACKEND_URL="http://127.0.0.1:3001/mcp"
 export MCP_AUTH_TOKEN="internal-mcp-token"
 export OAUTH_AUTHORIZATION_SERVER_ISSUER="https://issuer.example.com"
 export OAUTH_INTROSPECTION_URL="https://issuer.example.com/oauth2/introspect"
@@ -97,10 +102,37 @@ export OAUTH_INTROSPECTION_CLIENT_SECRET="proxy-introspection-client-secret"
 export OAUTH_REQUIRED_SCOPES="adbpg:mcp"
 export OAUTH_EXPECTED_AUDIENCE="https://mcp.example.com/mcp"
 
-uv run adbpg-oauth-proxy --host 0.0.0.0 --port 3001
+uv run adbpg-oauth-proxy --host 0.0.0.0 --port 3000
 ```
 
-For Claude.ai, create/register an OAuth client in your OAuth provider and use the redirect URI shown by Claude.ai during connector setup. Enable Authorization Code with PKCE if your provider has that option. Then enter these values in Claude.ai:
+#### Auth0 (JWT access tokens)
+
+For Auth0 — and any provider that issues JWT access tokens — use the JWT/JWKS mode instead of introspection. The proxy fetches Auth0's public signing keys from the JWKS endpoint and verifies each token locally:
+
+```bash
+export MCP_PUBLIC_URL="https://mcp.example.com/mcp"
+export MCP_BACKEND_URL="http://127.0.0.1:3001/mcp"
+export MCP_AUTH_TOKEN="internal-mcp-token"
+
+# Auth0 issuer keeps the trailing slash.
+export OAUTH_AUTHORIZATION_SERVER_ISSUER="https://YOUR_TENANT.us.auth0.com/"
+export OAUTH_JWKS_URL="https://YOUR_TENANT.us.auth0.com/.well-known/jwks.json"
+export OAUTH_ALGORITHMS="RS256"
+
+# Required for the JWT path: Auth0 tokens always carry "aud", so the proxy
+# rejects every token unless the expected audience is set. Use your Auth0 API
+# Identifier (audience).
+export OAUTH_EXPECTED_AUDIENCE="https://mcp.example.com/mcp"
+
+# Optional: Auth0 RBAC permissions are checked here too.
+# export OAUTH_REQUIRED_SCOPES="adbpg:mcp"
+
+uv run adbpg-oauth-proxy --host 0.0.0.0 --port 3000
+```
+
+In Auth0, register the MCP server as an **API** (its Identifier becomes the audience) and have the Claude.ai connector request that audience. Unlike introspection, the JWT mode needs no provider credentials of its own — only the public JWKS URL.
+
+ and use the redirect URI shown by Claude.ai during connector setup. Enable Authorization Code with PKCE if your provider has that option. Then enter these values in Claude.ai:
 
 - MCP server URL: `https://mcp.example.com/mcp`
 - OAuth Client ID: the Claude.ai OAuth client ID from your provider
@@ -120,7 +152,7 @@ ACCESS_TOKEN="$(
   jq -r .access_token
 )"
 
-curl http://localhost:3001/mcp \
+curl http://localhost:3000/mcp \
   -H "Authorization: Bearer ${ACCESS_TOKEN}"
 ```
 
@@ -179,7 +211,7 @@ To integrate this server with a parent MCP client, add the following configurati
       "--transport",
       "http",
       "--port",
-      "3000"
+      "3001"
     ],
     "env": {
       "ADBPG_HOST": "host",
@@ -320,7 +352,7 @@ For the optional OAuth reverse proxy:
 - `OAUTH_INTROSPECTION_URL`: OAuth token introspection endpoint.
 - `OAUTH_INTROSPECTION_CLIENT_ID`: OAuth client ID used by the proxy to call the introspection endpoint. `OAUTH_CLIENT_ID` is also accepted for backward compatibility.
 - `OAUTH_INTROSPECTION_CLIENT_SECRET`: OAuth client secret used by the proxy to call the introspection endpoint. `OAUTH_CLIENT_SECRET` is also accepted for backward compatibility.
-- `MCP_BACKEND_URL`: Internal MCP backend URL. Defaults to `http://127.0.0.1:3000/mcp`.
+- `MCP_BACKEND_URL`: Internal MCP backend URL. Defaults to `http://127.0.0.1:3001/mcp`.
 - `OAUTH_REQUIRED_SCOPES`: Optional space-separated or comma-separated scopes required on the access token.
 - `OAUTH_EXPECTED_AUDIENCE`: Optional audience value required on the access token.
 - `OAUTH_TOKEN_CACHE_SECONDS`: Optional introspection cache TTL. Defaults to `30`.
