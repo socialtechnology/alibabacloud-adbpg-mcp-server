@@ -7,9 +7,11 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+import jwt
 import uvicorn
 from starlette.applications import Starlette
 from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
@@ -38,12 +40,15 @@ class OAuthValidationError(PermissionError):
         self.status_code = status_code
 
 
-class OAuthIntrospectionProxy:
+class _OAuthProxyBase:
+    """Reverse proxy that authenticates requests before forwarding to the MCP backend.
+
+    Subclasses implement ``_validate_token`` with a concrete token-validation
+    strategy (RFC 7662 introspection or local JWT/JWKS verification).
+    """
+
     def __init__(
         self,
-        introspection_url: str,
-        oauth_client_id: str,
-        oauth_client_secret: str,
         authorization_server_issuer: str,
         backend_url: str,
         backend_auth_token: str | None,
@@ -53,9 +58,9 @@ class OAuthIntrospectionProxy:
         cache_seconds: int,
         resource_name: str,
     ):
-        self.introspection_url = introspection_url
-        self.oauth_client_id = oauth_client_id
-        self.oauth_client_secret = oauth_client_secret
+        # Raw issuer is used for JWT ``iss`` verification (Auth0 keeps a trailing
+        # slash), the stripped form is only for display in the metadata document.
+        self.issuer = authorization_server_issuer
         self.authorization_server_issuer = authorization_server_issuer.rstrip("/")
         self.backend_url = backend_url.rstrip("/")
         self.backend_auth_token = backend_auth_token
@@ -70,6 +75,30 @@ class OAuthIntrospectionProxy:
     async def close(self) -> None:
         await self._client.aclose()
 
+    async def _validate_token(self, token: str) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def _check_scopes(self, payload: dict[str, Any]) -> None:
+        if not self.required_scopes:
+            return
+        token_scopes = set(str(payload.get("scope", "")).split())
+        # Auth0 RBAC surfaces granted permissions in a ``permissions`` array.
+        token_scopes |= set(payload.get("permissions") or [])
+        missing = self.required_scopes - token_scopes
+        if missing:
+            raise OAuthValidationError(
+                f"Missing required OAuth scopes: {', '.join(sorted(missing))}",
+                status_code=403,
+            )
+
+    def _cache_payload(self, token: str, payload: dict[str, Any], now: float) -> None:
+        expires_in = (
+            int(payload.get("exp", 0)) - int(time.time()) if payload.get("exp") else self.cache_seconds
+        )
+        ttl = max(0, min(self.cache_seconds, expires_in))
+        if ttl > 0:
+            self._token_cache[token] = (now + ttl, payload)
+
     async def validate_token(self, token: str) -> dict[str, Any]:
         now = time.monotonic()
         cached = self._token_cache.get(token)
@@ -81,50 +110,9 @@ class OAuthIntrospectionProxy:
         for key in expired:
             del self._token_cache[key]
 
-        auth_value = base64.b64encode(
-            f"{self.oauth_client_id}:{self.oauth_client_secret}".encode("utf-8")
-        ).decode("ascii")
-        response = await self._client.post(
-            self.introspection_url,
-            data={"token": token},
-            headers={
-                "Authorization": f"Basic {auth_value}",
-                "Content-Type": "application/x-www-form-urlencoded",
-            },
-            timeout=10.0,
-        )
-        if response.status_code != 200:
-            logger.warning("OAuth introspection failed with status %s", response.status_code)
-            raise OAuthValidationError("Token introspection failed")
-
-        payload = response.json()
-        if not payload.get("active"):
-            raise OAuthValidationError("Inactive OAuth token")
-
-        if self.required_scopes:
-            token_scopes = set(str(payload.get("scope", "")).split())
-            missing = self.required_scopes - token_scopes
-            if missing:
-                raise OAuthValidationError(
-                    f"Missing required OAuth scopes: {', '.join(sorted(missing))}",
-                    status_code=403,
-                )
-
-        if self.expected_audience:
-            audience = payload.get("aud")
-            if isinstance(audience, str):
-                valid_audience = audience == self.expected_audience
-            elif isinstance(audience, list):
-                valid_audience = self.expected_audience in audience
-            else:
-                valid_audience = False
-            if not valid_audience:
-                raise OAuthValidationError("Invalid OAuth token audience")
-
-        expires_in = int(payload.get("exp", 0)) - int(time.time()) if payload.get("exp") else self.cache_seconds
-        ttl = max(0, min(self.cache_seconds, expires_in))
-        if ttl > 0:
-            self._token_cache[token] = (now + ttl, payload)
+        payload = await self._validate_token(token)
+        self._check_scopes(payload)
+        self._cache_payload(token, payload, now)
         return payload
 
     def _resource_url(self, request: Request) -> str:
@@ -220,6 +208,94 @@ class OAuthIntrospectionProxy:
         )
 
 
+class OAuthJwtProxy(_OAuthProxyBase):
+    """Validate access tokens locally as JWTs signed by the authorization server.
+
+    This is the recommended flow for Auth0 (and any OIDC provider that issues JWT
+    access tokens): public signing keys are fetched from the JWKS endpoint and
+    cached, so no network call is made to the authorization server per request.
+    """
+
+    def __init__(self, jwks_url: str, algorithms: list[str], **kwargs: Any):
+        super().__init__(**kwargs)
+        self.algorithms = algorithms or ["RS256"]
+        # PyJWKClient fetches and caches the signing keys from the JWKS endpoint.
+        self._jwks_client = jwt.PyJWKClient(jwks_url, cache_keys=True)
+
+    def _decode(self, token: str) -> dict[str, Any]:
+        signing_key = self._jwks_client.get_signing_key_from_jwt(token)
+        return jwt.decode(
+            token,
+            signing_key.key,
+            algorithms=self.algorithms,
+            audience=self.expected_audience,
+            issuer=self.issuer or None,
+            options={"require": ["exp", "iat"]},
+        )
+
+    async def _validate_token(self, token: str) -> dict[str, Any]:
+        try:
+            # get_signing_key_from_jwt / decode are blocking; run off the event loop.
+            return await run_in_threadpool(self._decode, token)
+        except jwt.PyJWTError as exc:
+            logger.warning("JWT validation failed: %s", exc)
+            raise OAuthValidationError("Invalid OAuth token") from exc
+
+
+class OAuthIntrospectionProxy(_OAuthProxyBase):
+    """Validate access tokens via an RFC 7662 introspection endpoint.
+
+    Note: Auth0 does not expose a standard introspection endpoint for access
+    tokens — use :class:`OAuthJwtProxy` (set ``OAUTH_JWKS_URL``) with Auth0.
+    """
+
+    def __init__(
+        self,
+        introspection_url: str,
+        oauth_client_id: str,
+        oauth_client_secret: str,
+        **kwargs: Any,
+    ):
+        super().__init__(**kwargs)
+        self.introspection_url = introspection_url
+        self.oauth_client_id = oauth_client_id
+        self.oauth_client_secret = oauth_client_secret
+
+    async def _validate_token(self, token: str) -> dict[str, Any]:
+        auth_value = base64.b64encode(
+            f"{self.oauth_client_id}:{self.oauth_client_secret}".encode("utf-8")
+        ).decode("ascii")
+        response = await self._client.post(
+            self.introspection_url,
+            data={"token": token},
+            headers={
+                "Authorization": f"Basic {auth_value}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            timeout=10.0,
+        )
+        if response.status_code != 200:
+            logger.warning("OAuth introspection failed with status %s", response.status_code)
+            raise OAuthValidationError("Token introspection failed")
+
+        payload = response.json()
+        if not payload.get("active"):
+            raise OAuthValidationError("Inactive OAuth token")
+
+        if self.expected_audience:
+            audience = payload.get("aud")
+            if isinstance(audience, str):
+                valid_audience = audience == self.expected_audience
+            elif isinstance(audience, list):
+                valid_audience = self.expected_audience in audience
+            else:
+                valid_audience = False
+            if not valid_audience:
+                raise OAuthValidationError("Invalid OAuth token audience")
+
+        return payload
+
+
 def _required_env(name: str) -> str:
     value = os.getenv(name)
     if not value:
@@ -240,10 +316,7 @@ def create_app() -> Starlette:
         for scope in os.getenv("OAUTH_REQUIRED_SCOPES", "").replace(",", " ").split()
         if scope.strip()
     }
-    proxy = OAuthIntrospectionProxy(
-        introspection_url=_required_env("OAUTH_INTROSPECTION_URL"),
-        oauth_client_id=_required_env_any("OAUTH_INTROSPECTION_CLIENT_ID", "OAUTH_CLIENT_ID"),
-        oauth_client_secret=_required_env_any("OAUTH_INTROSPECTION_CLIENT_SECRET", "OAUTH_CLIENT_SECRET"),
+    common = dict(
         authorization_server_issuer=_required_env("OAUTH_AUTHORIZATION_SERVER_ISSUER"),
         backend_url=os.getenv("MCP_BACKEND_URL", "http://127.0.0.1:3000/mcp"),
         backend_auth_token=os.getenv("MCP_AUTH_TOKEN"),
@@ -253,6 +326,30 @@ def create_app() -> Starlette:
         cache_seconds=int(os.getenv("OAUTH_TOKEN_CACHE_SECONDS", "30")),
         resource_name=os.getenv("MCP_RESOURCE_NAME", "AnalyticDB PostgreSQL MCP Server"),
     )
+
+    # Prefer local JWT/JWKS validation (required for Auth0); fall back to RFC 7662
+    # introspection when an introspection endpoint is configured instead.
+    jwks_url = os.getenv("OAUTH_JWKS_URL")
+    if jwks_url:
+        algorithms = [
+            algorithm.strip()
+            for algorithm in os.getenv("OAUTH_ALGORITHMS", "RS256").replace(",", " ").split()
+            if algorithm.strip()
+        ]
+        proxy: _OAuthProxyBase = OAuthJwtProxy(
+            jwks_url=jwks_url,
+            algorithms=algorithms,
+            **common,
+        )
+    else:
+        proxy = OAuthIntrospectionProxy(
+            introspection_url=_required_env("OAUTH_INTROSPECTION_URL"),
+            oauth_client_id=_required_env_any("OAUTH_INTROSPECTION_CLIENT_ID", "OAUTH_CLIENT_ID"),
+            oauth_client_secret=_required_env_any(
+                "OAUTH_INTROSPECTION_CLIENT_SECRET", "OAUTH_CLIENT_SECRET"
+            ),
+            **common,
+        )
 
     async def shutdown() -> None:
         await proxy.close()
@@ -270,7 +367,7 @@ def create_app() -> Starlette:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="OAuth introspection reverse proxy for adbpg-mcp-server")
+    parser = argparse.ArgumentParser(description="OAuth reverse proxy for adbpg-mcp-server")
     parser.add_argument("--host", default=os.getenv("OAUTH_PROXY_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.getenv("OAUTH_PROXY_PORT", "3001")))
     args = parser.parse_args()
