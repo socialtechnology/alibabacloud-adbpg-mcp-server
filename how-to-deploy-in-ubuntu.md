@@ -97,7 +97,69 @@ MCP_AUTH_TOKEN=replace-with-long-random-internal-token
 
 ### OAuth Proxy Environment
 
-Create `/etc/adbpg-mcp/oauth-proxy.env`:
+The proxy validates access tokens in one of two modes, selected by which
+variables you set:
+
+- **JWT / JWKS (recommended, and required for Auth0).** Set `OAUTH_JWKS_URL`.
+  The proxy verifies each token's signature locally against the provider's
+  public keys, so it makes no network call to the provider per request. Use
+  this when your provider issues JWT access tokens (Auth0, Okta, Keycloak,
+  Microsoft Entra ID, and most OIDC providers).
+- **RFC 7662 introspection (fallback).** Leave `OAUTH_JWKS_URL` unset and set
+  `OAUTH_INTROSPECTION_URL` plus introspection client credentials. Use this
+  only if your provider issues opaque access tokens and exposes a standard
+  introspection endpoint. Auth0 does **not** support this mode for access
+  tokens.
+
+Create `/etc/adbpg-mcp/oauth-proxy.env`.
+
+#### Option A — JWT / JWKS (Auth0 and most OIDC providers)
+
+```ini
+# Public URL entered in Claude.ai.
+MCP_PUBLIC_URL=https://mcp.example.com/mcp
+
+# Internal backend URL.
+MCP_BACKEND_URL=http://127.0.0.1:3000/mcp
+
+# Must match backend.env.
+MCP_AUTH_TOKEN=replace-with-long-random-internal-token
+
+# OAuth provider configuration.
+# For Auth0 the issuer includes the trailing slash, e.g. https://YOUR_TENANT.us.auth0.com/
+OAUTH_AUTHORIZATION_SERVER_ISSUER=https://YOUR_TENANT.us.auth0.com/
+
+# JWKS endpoint with the provider's public signing keys.
+# Auth0: https://YOUR_TENANT.us.auth0.com/.well-known/jwks.json
+OAUTH_JWKS_URL=https://YOUR_TENANT.us.auth0.com/.well-known/jwks.json
+
+# Signing algorithm(s). RS256 is the Auth0 default. Space- or comma-separated.
+OAUTH_ALGORITHMS=RS256
+
+# Required for the JWT path. Auth0 access tokens always carry an "aud" claim,
+# so the proxy rejects every token unless the expected audience is set. This
+# must equal the API Identifier (audience) configured in your provider.
+OAUTH_EXPECTED_AUDIENCE=https://mcp.example.com/mcp
+
+OAUTH_TOKEN_CACHE_SECONDS=30
+MCP_RESOURCE_NAME="AnalyticDB PostgreSQL MCP Server"
+
+# Optional scope hardening. Leave commented out until the connection works,
+# then enable once you confirm your provider issues tokens with a matching
+# "scope" (or Auth0 RBAC "permissions") claim; otherwise valid requests get 403.
+# OAUTH_REQUIRED_SCOPES=adbpg:mcp
+
+# Optional logging verbosity (DEBUG, INFO, WARNING, ERROR). Defaults to INFO.
+# LOG_LEVEL=INFO
+```
+
+> **Note (JWT path):** Unlike introspection, `OAUTH_EXPECTED_AUDIENCE` is **not**
+> optional here. Auth0 (and other JWT providers) always include an `aud` claim,
+> and the proxy rejects any token when no expected audience is configured. Set it
+> to your provider's API Identifier / audience — the same value you use as the
+> resource in Claude.ai.
+
+#### Option B — RFC 7662 introspection (opaque tokens)
 
 ```ini
 # Public URL entered in Claude.ai.
@@ -131,7 +193,11 @@ MCP_RESOURCE_NAME="AnalyticDB PostgreSQL MCP Server"
 # LOG_LEVEL=INFO
 ```
 
-> **Note:** With `OAUTH_REQUIRED_SCOPES` and `OAUTH_EXPECTED_AUDIENCE` left commented out, the proxy accepts any active token from your provider. Get the connection working this way first, then enable them for tighter access control once you have confirmed your provider returns matching `scope`/`aud` claims.
+> **Note (introspection path):** With `OAUTH_REQUIRED_SCOPES` and
+> `OAUTH_EXPECTED_AUDIENCE` left commented out, the proxy accepts any active
+> token from your provider. Get the connection working this way first, then
+> enable them for tighter access control once you have confirmed your provider
+> returns matching `scope`/`aud` claims.
 
 Lock down the environment files:
 
@@ -274,7 +340,10 @@ In your OAuth provider, create a client for Claude.ai:
 - PKCE: enabled, if your provider supports it.
 - Redirect URI: use the redirect URI shown by Claude.ai during connector setup.
 - Scope: `adbpg:mcp`, if you use `OAUTH_REQUIRED_SCOPES`.
-- Audience/resource: `https://mcp.example.com/mcp`, if your provider supports audience or resource indicators.
+- Audience/resource: `https://mcp.example.com/mcp`. For the JWT path this must
+  match `OAUTH_EXPECTED_AUDIENCE`, and the token the provider issues must carry
+  it as the `aud` claim. In Auth0, register this value as an **API** (its
+  Identifier is the audience) and have Claude.ai request that audience.
 
 Enter these values in Claude.ai:
 
@@ -283,7 +352,15 @@ Enter these values in Claude.ai:
 - OAuth Client Secret: the client secret created for Claude.ai
 - Scopes: leave empty for the first connection; set `adbpg:mcp` only after you enable `OAUTH_REQUIRED_SCOPES`
 
-The proxy also needs credentials for token introspection. Some providers allow you to reuse the same client configured in Claude.ai, but production deployments should use a separate introspection or resource-server client when the provider supports it.
+**JWT path (Option A):** the proxy needs no provider credentials of its own — it
+only fetches the public keys from `OAUTH_JWKS_URL`. Just make sure the access
+token Claude.ai obtains is a JWT issued for your audience (in Auth0, this happens
+when the connector requests the API you registered above).
+
+**Introspection path (Option B):** the proxy additionally needs credentials to
+call the introspection endpoint. Some providers allow reusing the same client
+configured in Claude.ai, but production deployments should use a separate
+introspection or resource-server client when the provider supports it.
 
 ## 8. Smoke Tests
 
