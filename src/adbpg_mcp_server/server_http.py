@@ -224,14 +224,17 @@ def run_http_server(host, port, auth_token=None):
             finally:
                 logger.info("ADBPG MCP Server shutting down…")
     
-    # 将MCP服务挂载到/mcp路径上，用户访问整个路径时，就会进入刚才创建的MCP HTTP会话管理器
+    # 挂载到根路径而非 /mcp。Starlette 的 Mount("/mcp") 只匹配 "/mcp/..."，
+    # 对不带斜杠的 "POST /mcp" 会返回 307 重定向到 "/mcp/"，而 MCP 客户端
+    # （如 Claude.ai）不会在重定向后重发 POST，导致握手失败。会话管理器本身
+    # 忽略请求路径，因此挂载到 "/" 可让 "/mcp" 直接命中，避免 307。
     middleware = []
     if auth_token:
         middleware.append(Middleware(BearerAuthMiddleware, token=auth_token))
 
     starlette_app = Starlette(
         debug=False,
-        routes=[Mount("/mcp", app=handle_streamable_http)],
+        routes=[Mount("/", app=handle_streamable_http)],
         lifespan=lifespan,
         middleware=middleware,
     )
